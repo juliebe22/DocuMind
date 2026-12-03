@@ -2,12 +2,14 @@
 import os
 import uuid
 from pathlib import Path
+from io import BytesIO
 
 import chromadb
 import fitz
 import requests
 from dotenv import load_dotenv
 from google import genai
+from pypdf import PdfReader
 from sentence_transformers import SentenceTransformer
 
 
@@ -30,6 +32,7 @@ COLLECTION_NAME = "documentos"
 
 CHUNK_SIZE = 900
 CHUNK_OVERLAP = 150
+BATCH_SIZE = 50
 
 
 # =====================================================
@@ -59,20 +62,104 @@ collection = chroma_client.get_or_create_collection(
 # 4. EXTRAIR TEXTO DOS DOCUMENTOS
 # =====================================================
 
+def extract_pdf_text(file_path: Path) -> str:
+    """
+    Tenta extrair o texto com PyMuPDF.
+    Se não conseguir, utiliza pypdf como alternativa.
+    """
+
+    extracted_pages = []
+
+    # Primeira tentativa: PyMuPDF
+    try:
+        with fitz.open(file_path) as pdf:
+
+            for page_number, page in enumerate(pdf, start=1):
+
+                try:
+                    page_text = page.get_text("text")
+
+                    if page_text and page_text.strip():
+                        extracted_pages.append(page_text)
+
+                except Exception as error:
+                    print(
+                        f"Erro na página {page_number} "
+                        f"com PyMuPDF: {error}"
+                    )
+
+    except Exception as error:
+        print(f"Falha ao abrir PDF com PyMuPDF: {error}")
+
+    text = "\n".join(extracted_pages).strip()
+
+    if text:
+        print(
+            f"PyMuPDF extraiu aproximadamente "
+            f"{len(text)} caracteres."
+        )
+        return text
+
+    # Segunda tentativa: pypdf
+    print("Tentando extrair o PDF com pypdf...")
+
+    extracted_pages = []
+
+    try:
+        reader = PdfReader(
+            str(file_path),
+            strict=False
+        )
+
+        if reader.is_encrypted:
+            raise ValueError(
+                "O PDF está protegido por senha."
+            )
+
+        for page_number, page in enumerate(reader.pages, start=1):
+
+            try:
+                page_text = page.extract_text()
+
+                if page_text and page_text.strip():
+                    extracted_pages.append(page_text)
+
+            except Exception as error:
+                print(
+                    f"Erro na página {page_number} "
+                    f"com pypdf: {error}"
+                )
+
+    except Exception as error:
+        raise ValueError(
+            f"Não foi possível extrair o texto do PDF. "
+            f"Detalhes: {error}"
+        )
+
+    text = "\n".join(extracted_pages).strip()
+
+    if not text:
+        raise ValueError(
+            "Nenhum texto foi extraído do PDF. "
+            "Verifique se ele possui texto selecionável "
+            "ou se precisa de OCR."
+        )
+
+    print(
+        f"pypdf extraiu aproximadamente "
+        f"{len(text)} caracteres."
+    )
+
+    return text
+
+
 def extract_text(file_path: Path) -> str:
 
     extension = file_path.suffix.lower()
 
     if extension == ".pdf":
 
-        pages = []
-
-        with fitz.open(file_path) as pdf:
-
-            for page in pdf:
-                pages.append(page.get_text("text"))
-
-        return "\n".join(pages)
+        return extract_pdf_text(file_path)
 
     elif extension == ".txt":
 
@@ -103,6 +190,11 @@ def split_text(
     if not text:
         return []
 
+    if overlap >= chunk_size:
+        raise ValueError(
+            "O overlap precisa ser menor que o tamanho do chunk."
+        )
+
     chunks = []
 
     start = 0
@@ -132,32 +224,60 @@ def index_document(file_name, file_bytes):
 
     safe_name = Path(file_name).name
 
+    if not safe_name:
+        raise ValueError("Nome de arquivo inválido.")
+
+    if not file_bytes:
+        raise ValueError("O arquivo está vazio.")
+
     destination = UPLOAD_DIR / safe_name
 
     destination.write_bytes(file_bytes)
 
+    print(f"Iniciando extração de: {safe_name}")
+
+    # Extrai o texto
     text = extract_text(destination)
 
+    if not text.strip():
+        raise ValueError(
+            f"Nenhum texto foi extraído de {safe_name}."
+        )
+
+    print(f"Texto extraído: {len(text)} caracteres.")
+
+    # Divide o texto
     chunks = split_text(text)
 
     if not chunks:
-
         raise ValueError(
-            f"Nenhum texto foi extraído de {safe_name}. "
-            "Verifique se o PDF possui texto selecionável."
+            f"Nenhum chunk foi gerado para {safe_name}."
         )
 
-    # Gera embeddings para todos os chunks.
-    embeddings = embedding_model.encode(
-        chunks,
-        normalize_embeddings=True
-    ).tolist()
+    print(f"Total de chunks gerados: {len(chunks)}")
 
-    # Remove a versão anterior do mesmo documento.
-    collection.delete(
-        where={"source": safe_name}
-    )
+    # Gera embeddings em lotes
+    embeddings = []
 
+    for start in range(0, len(chunks), BATCH_SIZE):
+
+        batch = chunks[start:start + BATCH_SIZE]
+
+        batch_embeddings = embedding_model.encode(
+            batch,
+            normalize_embeddings=True,
+            show_progress_bar=False
+        ).tolist()
+
+        embeddings.extend(batch_embeddings)
+
+        print(
+            f"Embeddings gerados: "
+            f"{min(start + BATCH_SIZE, len(chunks))}"
+            f"/{len(chunks)}"
+        )
+
+    # Prepara os identificadores e metadados
     ids = [
         str(uuid.uuid4())
         for _ in chunks
@@ -171,12 +291,31 @@ def index_document(file_name, file_bytes):
         for index in range(len(chunks))
     ]
 
-    # Salva textos, vetores e metadados no ChromaDB.
-    collection.add(
-        ids=ids,
-        documents=chunks,
-        embeddings=embeddings,
-        metadatas=metadatas
+    # Remove a versão anterior somente depois
+    # de concluir a extração e os embeddings.
+    collection.delete(
+        where={"source": safe_name}
+    )
+
+    # Insere no ChromaDB em lotes
+    for start in range(0, len(chunks), BATCH_SIZE):
+
+        end = start + BATCH_SIZE
+
+        collection.add(
+            ids=ids[start:end],
+            documents=chunks[start:end],
+            embeddings=embeddings[start:end],
+            metadatas=metadatas[start:end]
+        )
+
+        print(
+            f"Chunks armazenados: "
+            f"{min(end, len(chunks))}/{len(chunks)}"
+        )
+
+    print(
+        f"Documento {safe_name} indexado com sucesso!"
     )
 
     return len(chunks)
@@ -191,13 +330,11 @@ def retrieve(question, top_k=4):
     if collection.count() == 0:
         return []
 
-    # Converte a pergunta em embedding.
     question_embedding = embedding_model.encode(
         [question],
         normalize_embeddings=True
     ).tolist()
 
-    # Recupera os trechos mais próximos.
     result = collection.query(
         query_embeddings=question_embedding,
         n_results=min(top_k, collection.count()),
@@ -253,7 +390,6 @@ def generate_answer(question, matches):
             "no arquivo .env."
         )
 
-    # Monta o contexto com os trechos recuperados.
     context = "\n\n".join(
         (
             f"[Fonte: {item['source']} | "
@@ -295,7 +431,7 @@ RESPOSTA:
         "Não foi possível gerar uma resposta."
     )
 
-    # Integração opcional com n8n.
+    # Integração opcional com n8n
     webhook_url = os.getenv("N8N_WEBHOOK_URL")
 
     if webhook_url:
@@ -317,8 +453,6 @@ RESPOSTA:
 
         except requests.RequestException:
 
-            # A aplicação continua funcionando
-            # mesmo se o n8n estiver indisponível.
             pass
 
     return answer
