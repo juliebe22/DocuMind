@@ -1,0 +1,24 @@
+
+INTELIGÊNCIA ARTIFICIAL E BANCO DE DADOS VETORIAL
+
+A inteligência artificial é uma área da computação
+que desenvolve sistemas capazes de realizar tarefas
+que normalmente exigem inteligência humana.
+
+Um banco de dados vetorial armazena representações
+numéricas chamadas embeddings. Esses vetores permitem
+comparar conteúdos por proximidade semântica.
+
+O RAG, ou Retrieval-Augmented Generation, combina
+a recuperação de informações com a geração de texto.
+Primeiro, o sistema recupera trechos relevantes de uma
+base de conhecimento. Depois, utiliza esses trechos
+como contexto para gerar uma resposta.
+
+O ChromaDB é uma tecnologia que permite armazenar
+e consultar embeddings. Ele pode ser utilizado em
+aplicações de busca semântica e RAG.
+
+O Sentence Transformers permite transformar textos
+em vetores numéricos. Esses vetores representam
+características semânticas do conteúdo.
