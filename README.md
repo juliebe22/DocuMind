@@ -6,7 +6,7 @@ O DocuMind é uma aplicação que permite enviar documentos PDF e TXT, realizar 
 
 ## Demonstração
 
-🎥 **Vídeo de apresentação:** [Acessar no Google Drive](COLE_AQUI_O_LINK_DO_VIDEO)
+🎥 **Vídeo de apresentação:** [Acessar no Google Drive](https://drive.google.com/file/d/1u5MGL4vEecAe7Wa7Pc7Ia_bpu95tyaAP/view?usp=sharing)
 
 ## Tecnologias
 
